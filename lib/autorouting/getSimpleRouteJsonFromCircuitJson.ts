@@ -200,13 +200,15 @@ export const getSimpleRouteJsonFromCircuitJson = ({
 
   let bounds: { minX: number; maxX: number; minY: number; maxY: number }
 
-  if (board && !board.outline) {
+  if (board && (!board.outline || board.outline.length === 0)) {
     bounds = {
-      minX: board.center.x - board.width! / 2,
-      maxX: board.center.x + board.width! / 2,
-      minY: board.center.y - board.height! / 2,
-      maxY: board.center.y + board.height! / 2,
+      minX: board.center.x - (board.width ?? 0) / 2,
+      maxX: board.center.x + (board.width ?? 0) / 2,
+      minY: board.center.y - (board.height ?? 0) / 2,
+      maxY: board.center.y + (board.height ?? 0) / 2,
     }
+  } else if (allPoints.length === 0) {
+    bounds = { minX: -1, maxX: 1, minY: -1, maxY: 1 }
   } else {
     bounds = {
       minX: Math.min(...allPoints.map((p) => p.x)) - 1,
@@ -253,31 +255,29 @@ export const getSimpleRouteJsonFromCircuitJson = ({
 
       if (connectedPorts.length < 2) return null
 
-      // TODO handle trace.connected_source_net_ids
-      const [portA, portB] = connectedPorts
-      if (!portA || !portB) return null
-
-      if (portA.x === undefined || portA.y === undefined) {
-        console.error(
-          `(source_port_id: ${portA.source_port_id}) for trace ${trace.source_trace_id} does not have x/y coordinates. Skipping this trace.`,
-        )
-        return null
-      }
-      if (portB.x === undefined || portB.y === undefined) {
-        console.error(
-          `(source_port_id: ${portB.source_port_id}) for trace ${trace.source_trace_id} does not have x/y coordinates. Skipping this trace.`,
-        )
-        return null
+      const validPorts: Array<
+        (typeof connectedPorts)[number] & { x: number; y: number }
+      > = []
+      for (const port of connectedPorts) {
+        if (port.x === undefined || port.y === undefined) {
+          console.error(
+            `(source_port_id: ${port.source_port_id}) for trace ${trace.source_trace_id} does not have x/y coordinates. Skipping this trace.`,
+          )
+          return null
+        }
+        validPorts.push({ ...port, x: port.x, y: port.y })
       }
 
-      const layerA = portA.layers?.[0] ?? "top"
-      const layerB = portB.layers?.[0] ?? "top"
+      const validPortIds = new Set(
+        validPorts
+          .map((p) => p.pcb_port_id)
+          .filter((id): id is string => Boolean(id)),
+      )
 
-      // Collect all traceHints that apply to either port
+      // Collect all traceHints that apply to any port on this trace
       const matchingHints = traceHints.filter(
         (hint) =>
-          hint.pcb_port_id === portA.pcb_port_id ||
-          hint.pcb_port_id === portB.pcb_port_id,
+          Boolean(hint.pcb_port_id) && validPortIds.has(hint.pcb_port_id),
       )
 
       const hintPoints: { x: number; y: number; layer: string }[] = []
@@ -294,6 +294,9 @@ export const getSimpleRouteJsonFromCircuitJson = ({
         }
       }
 
+      const [firstPort, ...remainingPorts] = validPorts
+      if (!firstPort || remainingPorts.length === 0) return null
+
       return {
         name:
           trace.source_trace_id ??
@@ -304,20 +307,20 @@ export const getSimpleRouteJsonFromCircuitJson = ({
         width: trace.min_trace_thickness,
         pointsToConnect: [
           {
-            x: portA.x!,
-            y: portA.y!,
-            layer: layerA,
-            pointId: portA.pcb_port_id,
-            pcb_port_id: portA.pcb_port_id,
+            x: firstPort.x,
+            y: firstPort.y,
+            layer: firstPort.layers?.[0] ?? "top",
+            pointId: firstPort.pcb_port_id,
+            pcb_port_id: firstPort.pcb_port_id,
           },
           ...hintPoints,
-          {
-            x: portB.x!,
-            y: portB.y!,
-            layer: layerB,
-            pointId: portB.pcb_port_id,
-            pcb_port_id: portB.pcb_port_id,
-          },
+          ...remainingPorts.map((port) => ({
+            x: port.x,
+            y: port.y,
+            layer: port.layers?.[0] ?? "top",
+            pointId: port.pcb_port_id,
+            pcb_port_id: port.pcb_port_id,
+          })),
         ],
       } as SimpleRouteConnection
     })
@@ -347,21 +350,25 @@ export const getSimpleRouteJsonFromCircuitJson = ({
       )
     }
 
+    const seenNetPortIds = new Set<string>()
     connectionsFromNets.push({
       name: net.source_net_id ?? connMap.getNetConnectedToId(net.source_net_id),
       nominalTraceWidth: nominalTraceWidthFromConnectedTraces,
       width: nominalTraceWidthFromConnectedTraces,
       pointsToConnect: connectedSourceTraces.flatMap((st) => {
-        const pcb_ports = db.pcb_port
-          .list()
-          .filter((p) =>
-            st.connected_source_port_ids.includes(p.source_port_id),
-          )
+        const pcb_ports = db.pcb_port.list().filter((p) => {
+          if (!st.connected_source_port_ids.includes(p.source_port_id)) {
+            return false
+          }
+          if (seenNetPortIds.has(p.pcb_port_id)) return false
+          seenNetPortIds.add(p.pcb_port_id)
+          return true
+        })
 
         return pcb_ports.map((p) => ({
           x: p.x!,
           y: p.y!,
-          layer: (p.layers?.[0] as any) ?? "top",
+          layer: p.layers?.[0] ?? "top",
           pointId: p.pcb_port_id,
           pcb_port_id: p.pcb_port_id,
         }))
